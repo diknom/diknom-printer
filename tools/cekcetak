@@ -1,0 +1,156 @@
+#!/usr/bin/python3
+"""cekcetak - pantau berapa lembar yang sudah dicetak.
+
+Pakai:
+  cekcetak           ringkasan hari ini
+  cekcetak semua     semua job yang masih disimpan CUPS
+  cekcetak aktif     job yang sedang berjalan / tertunda
+  cekcetak --json    keluaran JSON (untuk skrip lain)
+
+Catatan: angka "lembar" adalah hitungan CUPS (job-media-sheets-completed).
+Bisa beda 1-2 dari lembar fisik kalau ada halaman gagal/tertarik setengah.
+"""
+import sys
+import re
+import json
+import datetime
+import subprocess
+import cups
+
+HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+         "Agustus", "September", "Oktober", "November", "Desember"]
+STATE = {3: "tertunda", 4: "ditahan", 5: "MENCETAK", 6: "berhenti",
+         7: "dibatalkan", 8: "gagal", 9: "selesai"}
+
+
+def jam(ts):
+    if not ts:
+        return "--:--"
+    return datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def user_dari_lpstat():
+    """CUPS 2.4 tidak mengirim job-name/user lewat IPP, jadi ambil dari lpstat."""
+    peta = {}
+    try:
+        out = subprocess.run(["lpstat", "-W", "all", "-o"], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return peta
+    for baris in out.splitlines():
+        bagian = baris.split()
+        if len(bagian) >= 2 and "-" in bagian[0]:
+            nomor = bagian[0].rsplit("-", 1)[-1]
+            if nomor.isdigit():
+                peta[int(nomor)] = bagian[1]
+    return peta
+
+
+def ambil_job(c):
+    user = user_dari_lpstat()
+    hasil = []
+    for jid in c.getJobs(which_jobs="all"):
+        a = c.getJobAttributes(jid, requested_attributes=["all"])
+        hasil.append({
+            "id": jid,
+            "state": a.get("job-state", 0),
+            "lembar": a.get("job-media-sheets-completed", 0) or 0,
+            "dibuat": a.get("time-at-creation", 0),
+            "selesai": a.get("time-at-completed", 0),
+            "user": user.get(jid, "-"),
+            "printer": str(a.get("job-printer-uri", "")).rsplit("/", 1)[-1],
+        })
+    return sorted(hasil, key=lambda j: j["id"])
+
+
+def baca_pagelog():
+    """Rekap permanen dari /var/log/cups/page_log (akurat per halaman)."""
+    entri = []
+    try:
+        with open("/var/log/cups/page_log", "r", errors="replace") as f:
+            for baris in f:
+                m = re.match(r'"?(\S+) (\S+) (\d+) \[([^\]]+)\] total (\d+)', baris)
+                if m:
+                    entri.append({
+                        "printer": m.group(1),
+                        "user": m.group(2),
+                        "job": int(m.group(3)),
+                        "waktu": m.group(4),
+                        "lembar": int(m.group(5)),
+                    })
+    except OSError:
+        pass
+    return entri
+
+
+def progres(c):
+    hasil = {}
+    try:
+        aktif = c.getJobs(which_jobs="not-completed")
+    except Exception:
+        return hasil
+    for jid in aktif:
+        try:
+            a = c.getJobAttributes(jid, requested_attributes=["all"])
+            printer = str(a.get("job-printer-uri", "")).rsplit("/", 1)[-1]
+            p = c.getPrinterAttributes(printer)
+            hasil[jid] = p.get("printer-state-message") or "memproses"
+        except Exception:
+            continue
+    return hasil
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else "hari-ini"
+    c = cups.Connection()
+    semua = ambil_job(c)
+
+    if arg == "--json":
+        print(json.dumps({"job": semua, "progres": progres(c)}, indent=2))
+        return
+
+    kini = datetime.datetime.now()
+    awal = datetime.datetime(kini.year, kini.month, kini.day).timestamp()
+
+    if arg == "semua":
+        data, judul = semua, "SEMUA JOB YANG DISIMPAN CUPS"
+    elif arg == "aktif":
+        data = [j for j in semua if j["state"] in (3, 4, 5, 6)]
+        judul = "JOB AKTIF / TERTUNDA"
+    else:
+        data = [j for j in semua if (j["dibuat"] or 0) >= awal]
+        judul = (f"HARI INI - {HARI[kini.weekday()]}, {kini.day} "
+                 f"{BULAN[kini.month - 1]} {kini.year}")
+
+    print(judul)
+    log = baca_pagelog()
+    cap = kini.strftime("%d/%b/%Y")
+    log_hari = [e for e in log if e["waktu"].startswith(cap)]
+    if log_hari:
+        print(f"  catatan permanen: {sum(e['lembar'] for e in log_hari)} lembar keluar hari ini")
+    elif log:
+        print(f"  catatan permanen: {sum(e['lembar'] for e in log)} lembar (semua hari)")
+    print("=" * 54)
+    if not data:
+        print("  (tidak ada job)")
+    else:
+        print(f"{'jam':>5}  {'job':>4}  {'user':<8} {'status':<10} {'lembar':>6}")
+        for j in data:
+            print(f"{jam(j['dibuat']):>5}  {j['id']:>4}  {j['user'][:8]:<8} "
+                  f"{STATE.get(j['state'], j['state']):<10} {j['lembar']:>6}")
+
+    total = sum(j["lembar"] for j in data)
+    print("=" * 54)
+    print(f"TOTAL  {len(data)} job  |  {total} lembar")
+
+    for jid, pesan in progres(c).items():
+        import re
+        m = re.search(r"Printing page (\d+)", pesan or "")
+        if m:
+            pesan = f"sedang mencetak halaman {m.group(1)}"
+        print(f"  job {jid}: {pesan}")
+
+
+if __name__ == "__main__":
+    main()

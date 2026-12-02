@@ -1,0 +1,4 @@
+#!/bin/bash
+# cetakfix - pulihkan printer yang berhenti/nyangkut tanpa mencetak apa pun.
+# Pakai: cetakfix   (akan minta password sudo di terminal)
+exec sudo bash "$HOME/.local/bin/cetakfix-root"

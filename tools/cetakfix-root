@@ -1,0 +1,53 @@
+#!/bin/bash
+# cetakfix-root - dipanggil oleh ~/.local/bin/cetakfix (butuh root).
+# Tujuan: lepas antrean yang ter-pause dan segarkan koneksi USB printer Epson
+# TANPA membuang job. Tidak mencetak apa pun.
+
+PRINTER=EPSON-L360
+VENDOR=04b8
+PRODUK=08d1
+
+echo "== 1. matikan backend lama yang nyangkut =="
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  [ -r "$d/cmdline" ] || continue
+  cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null) || continue
+  case "$cmd" in
+    *usb://EPSON*|*parallel:/dev/epson-l360*|*parallel:/dev/usb/lp*)
+      echo "   kill $pid"; kill -9 "$pid" 2>/dev/null ;;
+  esac
+done
+sleep 1
+
+echo "== 2. cari perangkat Epson =="
+NAMA=""
+for v in /sys/bus/usb/devices/*/idVendor; do
+  dir=$(dirname "$v")
+  if [ "$(cat "$v" 2>/dev/null)" = "$VENDOR" ] && [ "$(cat "$dir/idProduct" 2>/dev/null)" = "$PRODUK" ]; then
+    NAMA=$(basename "$dir"); break
+  fi
+done
+
+if [ -n "$NAMA" ]; then
+  echo "   perangkat: $NAMA"
+  echo "== 3. reset enumerasi USB =="
+  echo "$NAMA" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null && echo "   unbind ok"
+  sleep 3
+  echo "$NAMA" > /sys/bus/usb/drivers/usb/bind 2>/dev/null && echo "   bind ok"
+  sleep 3
+  udevadm trigger --subsystem-match=usbmisc 2>/dev/null
+  sleep 1
+  echo "   symlink: $(readlink -f /dev/epson-l360 2>/dev/null || echo 'BELUM ADA')"
+else
+  echo "   printer TIDAK ditemukan di USB (mati / kabel lepas?)"
+fi
+
+echo "== 4. lepas pause & aktifkan antrean =="
+cupsenable "$PRINTER" 2>&1
+cupsaccept "$PRINTER" 2>&1
+sleep 2
+
+echo
+echo "== hasil =="
+lpstat -p "$PRINTER" 2>&1 | head -3
+lpstat -o 2>&1 | head -5

@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Rahasia / konfigurasi lokal
+.env
+*.env
+secrets*
+
+# Log & sampah
+*.log
+.DS_Store

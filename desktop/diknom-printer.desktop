@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DikNom Printer
+Comment=Panel printer, antrean, dan hitungan lembar cetak
+Exec=diknom-printer
+Icon=printer
+Terminal=false
+Categories=System;Utility;
+Keywords=printer;cups;cetak;epson;diknom;

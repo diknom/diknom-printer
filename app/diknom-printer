@@ -1,0 +1,939 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""DikNom Printer — panel printer, antrean, dan hitungan lembar tercetak.
+
+Halaman:
+  Dashboard  ringkasan printer, job aktif, lembar keluar hari ini
+  Antrean    job aktif/tertunda + tombol perbaikan
+  Riwayat    daftar job yang masih disimpan CUPS
+  Alat       diagnostik USB/CUPS, status kertas, buka panel CUPS
+  Tentang    info aplikasi
+
+Tidak mencetak apa pun secara otomatis; aksi root memakai pkexec.
+"""
+import os
+import re
+import sys
+import json
+import subprocess
+import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox
+import webbrowser
+
+try:
+    import cups
+except ImportError:
+    cups = None
+
+APP = "DikNom Printer"
+VER = "1.0"
+HOME = os.path.expanduser("~")
+SHARE = os.path.join(HOME, ".local", "share", "diknom-printer")
+CETAKFIX = os.path.join(HOME, ".local", "bin", "cetakfix-root")
+PORTSTATUS = os.path.join(SHARE, "portstatus.py")
+SETORDER = os.path.join(SHARE, "setorder.sh")
+
+FONT = "Noto Sans"
+MONO = "Noto Sans Mono"
+BODY = 10
+SMALL = 9
+TINY = 8
+
+BG = "#0a0f15"
+SIDEBAR = "#080d13"
+CARD = "#111923"
+CARD_ALT = "#0e151e"
+BORDER = "#22303d"
+ACCENT = "#3b82f6"
+FG = "#e8eef5"
+MUT = "#93a1b3"
+DIM = "#526173"
+GREEN = "#34d399"
+RED = "#f87171"
+ORANGE = "#fbbf24"
+BLUE = "#60a5fa"
+PURPLE = "#c084fc"
+TEAL = "#2dd4bf"
+
+HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+BULAN = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+         "Agustus", "September", "Oktober", "November", "Desember"]
+STATE = {3: "tertunda", 4: "ditahan", 5: "MENCETAK", 6: "berhenti",
+         7: "dibatalkan", 8: "gagal", 9: "selesai"}
+STATE_COLOR = {3: ORANGE, 4: ORANGE, 5: GREEN, 6: RED, 7: DIM, 8: RED, 9: TEAL}
+
+
+# ------------------------------------------------------------------ data
+def jalan(cmd, timeout=8):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.stdout.strip()
+    except Exception:
+        return ""
+
+
+def hari_ini_ts():
+    n = datetime.datetime.now()
+    return datetime.datetime(n.year, n.month, n.day).timestamp()
+
+
+def jam(ts):
+    if not ts:
+        return "--:--"
+    return datetime.datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def tanggal_lengkap(ts):
+    if not ts:
+        return "—"
+    d = datetime.datetime.fromtimestamp(ts)
+    return (f"{HARI[d.weekday()]}, {d.day} {BULAN[d.month - 1]} {d.year} "
+            f"pukul {d:%H:%M}")
+
+
+def users_lpstat():
+    peta = {}
+    for baris in jalan(["lpstat", "-W", "all", "-o"]).splitlines():
+        bagian = baris.split()
+        if len(bagian) >= 2 and "-" in bagian[0]:
+            nomor = bagian[0].rsplit("-", 1)[-1]
+            if nomor.isdigit():
+                peta[int(nomor)] = bagian[1]
+    return peta
+
+
+def daftar_printer():
+    if cups is None:
+        return {}
+    hasil = {}
+    try:
+        c = cups.Connection()
+        for nama, info in c.getPrinters().items():
+            a = c.getPrinterAttributes(nama, requested_attributes=["all"])
+            hasil[nama] = {
+                "nama": nama,
+                "desc": info.get("printer-info", nama),
+                "state": a.get("printer-state", 0),
+                "message": a.get("printer-state-message", "") or "",
+                "reasons": a.get("printer-state-reasons", []) or [],
+                "uri": a.get("device-uri", "") or "",
+                "model": a.get("printer-make-and-model", "") or "",
+                "accepting": a.get("printer-is-accepting-jobs", False),
+                "location": a.get("printer-location", "") or "",
+            }
+    except Exception:
+        pass
+    return hasil
+
+
+def daftar_job(which="all"):
+    if cups is None:
+        return []
+    user = users_lpstat()
+    hasil = []
+    try:
+        c = cups.Connection()
+        for jid in c.getJobs(which_jobs=which):
+            a = c.getJobAttributes(jid, requested_attributes=["all"])
+            hasil.append({
+                "id": jid,
+                "state": a.get("job-state", 0),
+                "lembar": a.get("job-media-sheets-completed", 0) or 0,
+                "dibuat": a.get("time-at-creation", 0),
+                "selesai": a.get("time-at-completed", 0),
+                "user": user.get(jid, "—"),
+                "printer": str(a.get("job-printer-uri", "")).rsplit("/", 1)[-1],
+            })
+    except Exception:
+        pass
+    return sorted(hasil, key=lambda j: j["id"])
+
+
+def progres_job():
+    if cups is None:
+        return {}
+    hasil = {}
+    try:
+        c = cups.Connection()
+        for jid in c.getJobs(which_jobs="not-completed"):
+            a = c.getJobAttributes(jid, requested_attributes=["all"])
+            printer = str(a.get("job-printer-uri", "")).rsplit("/", 1)[-1]
+            p = c.getPrinterAttributes(printer)
+            pesan = p.get("printer-state-message") or ""
+            m = re.search(r"Printing page (\d+), (\d+)%", pesan)
+            if m:
+                pesan = f"halaman {m.group(1)} · {m.group(2)}%"
+            elif re.search(r"Printing page (\d+)", pesan):
+                pesan = "halaman " + re.search(r"Printing page (\d+)", pesan).group(1)
+            elif "Rendering" in pesan or "Processing page" in pesan:
+                m2 = re.search(r"page (\d+)", pesan)
+                pesan = f"menyiapkan halaman {m2.group(1)}" if m2 else "menyiapkan data"
+            elif "Form mounted" in pesan:
+                pesan = "menunggu printer"
+            elif not pesan:
+                pesan = "menunggu"
+            hasil[jid] = pesan or "memproses"
+    except Exception:
+        pass
+    return hasil
+
+
+def baca_pagelog():
+    entri = []
+    try:
+        with open("/var/log/cups/page_log", "r", errors="replace") as f:
+            for baris in f:
+                m = re.match(r'"?(\S+) (\S+) (\d+) \[([^\]]+)\] total (\d+)',
+                             baris)
+                if m:
+                    entri.append({
+                        "printer": m.group(1), "user": m.group(2),
+                        "job": int(m.group(3)), "waktu": m.group(4),
+                        "lembar": int(m.group(5)),
+                    })
+    except OSError:
+        pass
+    return entri
+
+
+def lembar_mulai_kapan():
+    """Waktu paling awal di page_log (sejak pencatatan permanen aktif)."""
+    log = baca_pagelog()
+    if not log:
+        return None
+    return log[0]["waktu"]
+
+
+def parse_waktu_log(teks):
+    """'02/Dec/2026:14:09:08 +0700' -> 'Rabu, 2 Desember 2026 pukul 14:09'."""
+    try:
+        d = datetime.datetime.strptime(teks.split(" ")[0], "%d/%b/%Y:%H:%M:%S")
+        return (f"{HARI[d.weekday()]}, {d.day} {BULAN[d.month - 1]} {d.year} "
+                f"pukul {d:%H:%M}")
+    except Exception:
+        return teks
+
+
+def urutan_cetak(printer="EPSON-L360"):
+    """Baca default OutputOrder dari PPD: 'Normal' atau 'Reverse'."""
+    for baris in jalan(["lpoptions", "-p", printer, "-l"]).splitlines():
+        if baris.lower().startswith("outputorder"):
+            for opsi in baris.split(":", 1)[-1].split():
+                if opsi.startswith("*"):
+                    return opsi[1:]
+    return ""
+
+
+def printer_usb():
+    hasil = []
+    base = "/sys/bus/usb/devices"
+    if not os.path.isdir(base):
+        return hasil
+    for nama in sorted(os.listdir(base)):
+        p = os.path.join(base, nama)
+        try:
+            vid = open(os.path.join(p, "idVendor")).read().strip()
+            pid = open(os.path.join(p, "idProduct")).read().strip()
+            produk = open(os.path.join(p, "product")).read().strip()
+            pabrikan = open(os.path.join(p, "manufacturer")).read().strip()
+            serial = open(os.path.join(p, "serial")).read().strip()
+        except Exception:
+            continue
+        if vid != "04b8":          # Seiko Epson
+            continue
+        hasil.append({"node": nama, "vid": vid, "pid": pid,
+                      "produk": produk, "pabrikan": pabrikan,
+                      "serial": serial})
+    return hasil
+
+
+def device_node():
+    node = "/dev/epson-l360"
+    if os.path.exists(node):
+        return os.path.realpath(node)
+    import glob
+    kandidat = glob.glob("/dev/usb/lp*")
+    return kandidat[0] if kandidat else ""
+
+
+# ------------------------------------------------------------------ widget
+class Card(tk.Frame):
+    def __init__(self, master, title, subtitle="", accent=None):
+        super().__init__(master, bg=CARD, highlightbackground=BORDER,
+                         highlightthickness=1, bd=0)
+        self.vals = {}
+        head = tk.Frame(self, bg=CARD)
+        head.pack(fill="x", padx=16, pady=(14, 0))
+        if accent:
+            bar = tk.Frame(head, bg=accent, width=3, height=15)
+            bar.pack(side="left", padx=(0, 9), pady=1)
+            bar.pack_propagate(False)
+        tk.Label(head, text=title, bg=CARD, fg=FG,
+                 font=(FONT, 11, "bold"), anchor="w").pack(side="left")
+        self.sub = tk.Label(head, text=subtitle, bg=CARD, fg=MUT,
+                            font=(FONT, TINY), anchor="e")
+        self.sub.pack(side="right")
+        self.body = tk.Frame(self, bg=CARD)
+        self.body.pack(fill="both", expand=True, padx=16, pady=(10, 14))
+
+    def row(self, label, value="—", key=None, width=18, mono=False, color=FG):
+        f = tk.Frame(self.body, bg=CARD)
+        f.pack(fill="x", pady=1)
+        tk.Label(f, text=label, bg=CARD, fg=MUT, font=(FONT, SMALL),
+                 width=width, anchor="w").pack(side="left")
+        lbl = tk.Label(f, text=value, bg=CARD, fg=color,
+                       font=(MONO if mono else FONT, SMALL), anchor="w")
+        lbl.pack(side="left", fill="x", expand=True)
+        if key:
+            self.vals[key] = lbl
+        return lbl
+
+    def set(self, key, text, color=None):
+        lbl = self.vals.get(key)
+        if lbl is not None:
+            lbl.configure(text=text)
+            if color:
+                lbl.configure(fg=color)
+
+    def set_sub(self, text):
+        self.sub.configure(text=text)
+
+
+def style_tree(widget, name="Dik.Treeview"):
+    st = ttk.Style(widget)
+    try:
+        st.theme_use("clam")
+    except Exception:
+        pass
+    st.configure(name, background=CARD, fieldbackground=CARD, foreground=FG,
+                 borderwidth=0, rowheight=29, font=(FONT, SMALL))
+    st.configure(name + ".Heading", background=CARD_ALT, foreground=MUT,
+                 relief="flat", borderwidth=0, font=(FONT, TINY, "bold"))
+    st.map(name, background=[("selected", ACCENT)],
+           foreground=[("selected", "#ffffff")])
+    st.configure("Dik.Vertical.TScrollbar", background=CARD_ALT,
+                 troughcolor=BG, bordercolor=BG, arrowcolor=MUT, width=11,
+                 darkcolor=CARD_ALT, lightcolor=CARD_ALT, relief="flat")
+
+
+def tombol(parent, text, cmd, bg=CARD_ALT, fg=FG, width=None):
+    b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
+                  activebackground=BORDER, activeforeground=FG,
+                  relief="flat", bd=0, font=(FONT, SMALL, "bold"),
+                  padx=14, pady=7, cursor="hand2",
+                  highlightthickness=1, highlightbackground=BORDER)
+    if width:
+        b.configure(width=width)
+    return b
+
+
+# ------------------------------------------------------------------ halaman
+class Dashboard(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        self.app = app
+
+        grid = tk.Frame(self, bg=BG)
+        grid.pack(fill="both", expand=True)
+        grid.columnconfigure(0, weight=1, uniform="c")
+        grid.columnconfigure(1, weight=1, uniform="c")
+
+        self.c_printer = Card(grid, "Printer", "koneksi USB", accent=ACCENT)
+        self.c_printer.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 10))
+        for kunci, label, mono in (
+                ("konek", "Terhubung", False),
+                ("model", "Model", False),
+                ("port", "Port USB", True),
+                ("driver", "Driver", False),
+                ("antrean", "Antrean", False),
+                ("job", "Job aktif", False)):
+            self.c_printer.row(label, "—", key=kunci, mono=mono)
+
+        self.c_cetak = Card(grid, "Cetak", "hari ini", accent=GREEN)
+        self.c_cetak.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 10))
+        for kunci, label in (
+                ("lembar", "Lembar keluar"),
+                ("jobcetak", "Job selesai"),
+                ("jobbatal", "Job dibatalkan"),
+                ("terakhir", "Cetakan terakhir"),
+                ("urutan", "Urutan cetak"),
+                ("sejak", "Catatan aktif sejak")):
+            self.c_cetak.row(label, "—", key=kunci)
+
+        self.c_aktif = Card(grid, "Antrean aktif", "job yang sedang/akan dicetak",
+                            accent=ORANGE)
+        self.c_aktif.grid(row=1, column=0, columnspan=2, sticky="nsew")
+        grid.rowconfigure(1, weight=1)
+
+        kolom = ("job", "user", "status", "lembar", "progres")
+        self.tree = ttk.Treeview(self.c_aktif.body, columns=kolom, show="headings",
+                                 style="Dik.Treeview", height=6)
+        for col, judul, lebar in (("job", "JOB", 70), ("user", "USER", 110),
+                                  ("status", "STATUS", 130),
+                                  ("lembar", "LEMBAR", 80),
+                                  ("progres", "PROGRES", 320)):
+            self.tree.heading(col, text=judul)
+            self.tree.column(col, width=lebar, anchor="w")
+        self.tree.pack(fill="both", expand=True)
+
+    def refresh(self):
+        printer = daftar_printer()
+        usb = printer_usb()
+        node = device_node()
+
+        if usb:
+            p = usb[0]
+            self.c_printer.set("konek", "ya", GREEN)
+            self.c_printer.set("model", p["produk"] or "EPSON")
+            self.c_printer.set("port", f"{node}  (USB {p['node']})" if node else p["node"])
+        else:
+            self.c_printer.set("konek", "tidak terdeteksi", RED)
+            self.c_printer.set("model", "—")
+            self.c_printer.set("port", "—")
+
+        if printer:
+            nama, info = sorted(printer.items())[0]
+            st = {3: "siap", 4: "MENCETAK", 5: "berhenti"}.get(info["state"], "?")
+            warna = GREEN if info["state"] in (3, 4) else RED
+            self.c_printer.set("antrean", f"{nama} · {st}", warna)
+            self.c_printer.set("driver", info["model"] or info["uri"])
+        else:
+            self.c_printer.set("antrean", "tidak ada antrean", RED)
+            self.c_printer.set("driver", "—")
+
+        job_aktif = daftar_job("not-completed")
+        self.c_printer.set("job", str(len(job_aktif)) if job_aktif else "tidak ada")
+
+        # hitungan hari ini
+        log = baca_pagelog()
+        cap = datetime.datetime.now().strftime("%d/%b/%Y")
+        log_hari = [e for e in log if e["waktu"].startswith(cap)]
+        lembar = sum(e["lembar"] for e in log_hari)
+
+        job = daftar_job("all")
+        awal = hari_ini_ts()
+        job_hari = [j for j in job if (j["dibuat"] or 0) >= awal]
+        selesai = [j for j in job_hari if j["state"] == 9]
+        batal = [j for j in job_hari if j["state"] in (7, 8)]
+        terakhir = max((j["dibuat"] for j in job_hari), default=0)
+
+        self.c_cetak.set("lembar", f"{lembar} lembar" if log_hari else "belum tercatat")
+        self.c_cetak.set("jobcetak", str(len(selesai)))
+        self.c_cetak.set("jobbatal", str(len(batal)), ORANGE if batal else FG)
+        self.c_cetak.set("terakhir", jam(terakhir))
+        urut = urutan_cetak()
+        label_urut = {"Normal": "1 → N (depan)", "Reverse": "N → 1 (belakang)"}.get(urut, urut or "—")
+        self.c_cetak.set("urutan", label_urut)
+        sejak = lembar_mulai_kapan()
+        self.c_cetak.set("sejak", parse_waktu_log(sejak) if sejak else "—")
+
+        # tabel job aktif
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        prog = progres_job()
+        for j in job_aktif:
+            self.tree.insert("", "end", values=(
+                f"#{j['id']}", j["user"], STATE.get(j["state"], "?"),
+                j["lembar"], prog.get(j["id"], "menunggu")))
+
+
+class AntreanPage(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        self.app = app
+
+        alat = tk.Frame(self, bg=BG)
+        alat.pack(fill="x", pady=(0, 10))
+        tombol(alat, "Segarkan", self.refresh).pack(side="left", padx=(0, 8))
+        tombol(alat, "Perbaiki antrean", self.perbaiki, bg=ACCENT).pack(side="left", padx=(0, 8))
+        tombol(alat, "Batalkan semua job", self.batalkan_semua, bg="#3a1d1d",
+               fg=RED).pack(side="left")
+
+        self.info = tk.Label(self, text="", bg=BG, fg=MUT, font=(FONT, SMALL),
+                             anchor="w")
+        self.info.pack(fill="x", pady=(0, 8))
+
+        kartu = Card(self, "Job di antrean", "aktif & tertunda", accent=ORANGE)
+        kartu.pack(fill="both", expand=True)
+        kolom = ("job", "user", "status", "lembar", "jam", "progres")
+        self.tree = ttk.Treeview(kartu.body, columns=kolom, show="headings",
+                                 style="Dik.Treeview")
+        for col, judul, lebar in (("job", "JOB", 70), ("user", "USER", 100),
+                                  ("status", "STATUS", 110),
+                                  ("lembar", "LEMBAR", 70), ("jam", "DIBUAT", 70),
+                                  ("progres", "PROGRES", 300)):
+            self.tree.heading(col, text=judul)
+            self.tree.column(col, width=lebar, anchor="w")
+        self.tree.pack(fill="both", expand=True)
+
+    def refresh(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        jobs = daftar_job("not-completed")
+        prog = progres_job()
+        for j in jobs:
+            self.tree.insert("", "end", values=(
+                f"#{j['id']}", j["user"], STATE.get(j["state"], "?"),
+                j["lembar"], jam(j["dibuat"]), prog.get(j["id"], "menunggu")))
+        printer = daftar_printer()
+        if printer:
+            nama, info = sorted(printer.items())[0]
+            pesan = info["message"] or "siap"
+            self.info.configure(text=f"{nama}: {pesan}")
+        else:
+            self.info.configure(text="Tidak ada antrean printer.")
+
+    def perbaiki(self):
+        script = CETAKFIX
+        if not os.path.exists(script):
+            self.app.status("Skrip perbaikan tidak ditemukan.")
+            return
+        subprocess.Popen(["pkexec", "bash", script])
+        self.app.status("Menjalankan perbaikan antrean…")
+
+    def batalkan_semua(self):
+        if subprocess.run(["cancel", "-a"], capture_output=True).returncode == 0:
+            self.app.status("Semua job dibatalkan.")
+        self.refresh()
+
+
+class RiwayatPage(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        self.app = app
+        self.mode = tk.StringVar(value="hari")
+
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", pady=(0, 10))
+        for teks, nilai in (("Hari ini", "hari"), ("Semua", "semua")):
+            tk.Radiobutton(bar, text=teks, value=nilai, variable=self.mode,
+                           command=self.refresh, bg=BG, fg=MUT,
+                           selectcolor=CARD, activebackground=BG,
+                           activeforeground=FG, font=(FONT, SMALL),
+                           highlightthickness=0).pack(side="left", padx=(0, 12))
+        self.total = tk.Label(bar, text="", bg=BG, fg=FG, font=(FONT, SMALL, "bold"))
+        self.total.pack(side="right")
+
+        kartu = Card(self, "Riwayat cetak", "dari CUPS", accent=TEAL)
+        kartu.pack(fill="both", expand=True)
+        kolom = ("jam", "job", "user", "status", "lembar")
+        self.tree = ttk.Treeview(kartu.body, columns=kolom, show="headings",
+                                 style="Dik.Treeview")
+        for col, judul, lebar in (("jam", "JAM", 70), ("job", "JOB", 70),
+                                  ("user", "USER", 110), ("status", "STATUS", 140),
+                                  ("lembar", "LEMBAR", 90)):
+            self.tree.heading(col, text=judul)
+            self.tree.column(col, width=lebar, anchor="w")
+        self.tree.pack(fill="both", expand=True)
+
+    def refresh(self):
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        jobs = daftar_job("all")
+        if self.mode.get() == "hari":
+            awal = hari_ini_ts()
+            jobs = [j for j in jobs if (j["dibuat"] or 0) >= awal]
+        for j in jobs:
+            self.tree.insert("", "end", values=(
+                jam(j["dibuat"]), f"#{j['id']}", j["user"],
+                STATE.get(j["state"], "?"), j["lembar"]))
+        total = sum(j["lembar"] for j in jobs)
+        self.total.configure(text=f"{len(jobs)} job · {total} lembar (CUPS)")
+
+
+class AlatPage(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        self.app = app
+
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", pady=(0, 10))
+        tombol(bar, "Periksa lagi", self.refresh).pack(side="left", padx=(0, 8))
+        tombol(bar, "Cek status kertas", self.cek_kertas,
+               bg=ACCENT).pack(side="left", padx=(0, 8))
+        tombol(bar, "Buka panel CUPS", self.buka_cups).pack(side="left", padx=(0, 8))
+        tombol(bar, "Buka folder log", self.buka_log).pack(side="left")
+
+        kartu = Card(self, "Diagnostik", "USB · perangkat · CUPS", accent=PURPLE)
+        kartu.pack(fill="both", expand=True)
+        self.teks = tk.Text(kartu.body, bg=INPUT_BG(), fg=FG, insertbackground=FG,
+                            relief="flat", bd=0, wrap="word",
+                            font=(MONO, SMALL), padx=12, pady=10,
+                            highlightthickness=1, highlightbackground=BORDER)
+        self.teks.pack(fill="both", expand=True)
+
+    def refresh(self):
+        baris = []
+        baris.append("== PERANGKAT USB ==")
+        usb = printer_usb()
+        if not usb:
+            baris.append("  (tidak ada perangkat Epson terdeteksi)")
+        for p in usb:
+            baris.append(f"  {p['node']}: {p['pabrikan']} {p['produk']}")
+            baris.append(f"     serial: {p['serial'] or '—'}   id: {p['vid']}:{p['pid']}")
+        baris.append(f"  device node: {device_node() or '—'}")
+        baris.append("")
+        baris.append("== ANTREAN CUPS ==")
+        printer = daftar_printer()
+        if not printer:
+            baris.append("  (tidak ada antrean)")
+        for nama, info in sorted(printer.items()):
+            baris.append(f"  {nama}: {info['model']}")
+            baris.append(f"     URI    : {info['uri']}")
+            baris.append(f"     status : {info['message'] or 'siap'} "
+                         f"{info['reasons']}")
+        baris.append("")
+        baris.append("== CATATAN CETAK ==")
+        sejak = lembar_mulai_kapan()
+        baris.append(f"  page_log aktif sejak: {parse_waktu_log(sejak) if sejak else 'belum ada catatan'}")
+        log = baca_pagelog()
+        baris.append(f"  entri tercatat: {len(log)} job")
+        cap = datetime.datetime.now().strftime("%d/%b/%Y")
+        hari = [e for e in log if e["waktu"].startswith(cap)]
+        baris.append(f"  hari ini: {sum(e['lembar'] for e in hari)} lembar")
+        baris.append("")
+        baris.append("== CUPS ==")
+        baris.append("  " + (jalan(["systemctl", "is-active", "cups"]) or "tidak diketahui"))
+        self.teks.configure(state="normal")
+        self.teks.delete("1.0", "end")
+        self.teks.insert("1.0", "\n".join(baris))
+
+    def cek_kertas(self):
+        if not os.path.exists(PORTSTATUS):
+            self.app.status("Helper status kertas tidak ada.")
+            return
+        hasil = "/tmp/diknom-printer-kertas.txt"
+        try:
+            os.unlink(hasil)
+        except OSError:
+            pass
+        subprocess.Popen(["pkexec", "/usr/bin/python3", PORTSTATUS])
+        self.app.status("Membaca status kertas…")
+        self.after(2500, lambda: self._tampilkan_kertas(hasil))
+
+    def _tampilkan_kertas(self, hasil):
+        try:
+            with open(hasil) as f:
+                isi = f.read().strip()
+        except OSError:
+            isi = "Belum ada jawaban dari printer.\nCoba lagi saat printer tidak sibuk."
+        messagebox.showinfo("Status kertas", isi, parent=self)
+
+    def buka_cups(self):
+        webbrowser.open("http://localhost:631/printers")
+
+    def buka_log(self):
+        subprocess.Popen(["xdg-open", "/var/log/cups"])
+
+
+def INPUT_BG():
+    return "#0b1219"
+
+
+class PengaturanPage(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        self.app = app
+        self.pilihan = tk.StringVar(value="Normal")
+
+        kartu = Card(self, "Urutan cetak", "berlaku untuk job berikutnya",
+                     accent=ACCENT)
+        kartu.pack(fill="x")
+        tk.Label(kartu.body,
+                 text="Printer inkjet biasanya mencetak dari halaman terakhir supaya "
+                      "tumpukan hasilnya urut. Kalau mau halaman 1 keluar lebih dulu, "
+                      "pilih Depan → Belakang.",
+                 bg=CARD, fg=MUT, font=(FONT, SMALL), justify="left",
+                 wraplength=760, anchor="w").pack(fill="x", pady=(0, 12))
+
+        for nilai, teks in (
+                ("Normal", "Depan → Belakang  (halaman 1, 2, 3 … keluar berurutan)"),
+                ("Reverse", "Belakang → Depan  (halaman terakhir keluar lebih dulu)")):
+            tk.Radiobutton(kartu.body, text=teks, value=nilai,
+                           variable=self.pilihan, bg=CARD, fg=FG,
+                           selectcolor=CARD_ALT, activebackground=CARD,
+                           activeforeground=FG, font=(FONT, BODY),
+                           highlightthickness=0, anchor="w").pack(fill="x", pady=3)
+
+        baris = tk.Frame(kartu.body, bg=CARD)
+        baris.pack(fill="x", pady=(14, 0))
+        tombol(baris, "Terapkan", self.terapkan, bg=ACCENT).pack(side="left")
+        self.info = tk.Label(baris, text="", bg=CARD, fg=MUT, font=(FONT, SMALL))
+        self.info.pack(side="left", padx=12)
+
+        kartu2 = Card(self, "Catatan", "yang perlu diketahui", accent=ORANGE)
+        kartu2.pack(fill="x", pady=(12, 0))
+        tk.Label(kartu2.body,
+                 text="• Pengaturan ini mengubah default antrean EPSON-L360; "
+                      "job yang sudah masuk antrean tidak berubah.\n"
+                      "• Kalau cetak dari Chrome/aplikasi lain, pilihan halaman di "
+                      "dialog cetak tetap dihormati; ini hanya urutan keluar.\n"
+                      "• Butuh izin root (muncul dialog password) saat menekan Terapkan.",
+                 bg=CARD, fg=MUT, font=(FONT, SMALL), justify="left",
+                 anchor="w").pack(fill="x")
+
+    def refresh(self):
+        urut = urutan_cetak()
+        if urut in ("Normal", "Reverse"):
+            self.pilihan.set(urut)
+            teks = {"Normal": "sekarang: depan → belakang",
+                    "Reverse": "sekarang: belakang → depan"}[urut]
+            self.info.configure(text=teks, fg=MUT)
+        else:
+            self.info.configure(text="tidak terbaca", fg=ORANGE)
+
+    def terapkan(self):
+        nilai = self.pilihan.get().lower()
+        if not os.path.exists(SETORDER):
+            self.info.configure(text="skrip pengaturan tidak ditemukan", fg=RED)
+            return
+        try:
+            os.unlink("/tmp/diknom-printer-order.txt")
+        except OSError:
+            pass
+        subprocess.Popen(["pkexec", "bash", SETORDER, nilai])
+        self.info.configure(text="menerapkan…", fg=MUT)
+        self.after(2500, self._cek)
+
+    def _cek(self):
+        try:
+            with open("/tmp/diknom-printer-order.txt") as f:
+                hasil = f.read().strip()
+        except OSError:
+            hasil = ""
+        if hasil.startswith("Normal") or hasil.startswith("Reverse"):
+            self.info.configure(text=f"tersimpan: {hasil}", fg=GREEN)
+        elif hasil.startswith("GAKAL"):
+            self.info.configure(text="gagal: " + hasil.splitlines()[-1][:60], fg=RED)
+        else:
+            self.info.configure(text="belum ada jawaban (izin dibatalkan?)", fg=ORANGE)
+        self.refresh()
+
+
+class AboutPage(tk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, bg=BG)
+        kartu = Card(self, "Tentang", "DikNom Printer", accent=ACCENT)
+        kartu.pack(fill="x")
+        kartu.row("Aplikasi", APP, width=16)
+        kartu.row("Versi", VER, width=16)
+        kartu.row("Lokasi", SHARE, width=16, mono=True)
+        kartu.row("Printer", "Epson L360 · driver Gutenprint (L310)", width=16)
+        kartu.row("Jalur cetak", "CUPS → /dev/epson-l360 (kernel usblp)", width=16)
+        kartu.row("Perintah CLI", "cekcetak · cetakfix", width=16, mono=True)
+        kartu.row("Catatan", "Tidak mencetak otomatis; aksi root via pkexec", width=16)
+
+
+# ------------------------------------------------------------------ app
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.pages = {}
+        self.current = None
+        root.title(APP)
+        root.configure(bg=BG)
+        root.geometry("1140x720+60+30")
+        root.minsize(1000, 660)
+        self.build()
+        self.show("dashboard")
+        for idx, key in enumerate(("dashboard", "antrean", "riwayat",
+                                   "pengaturan", "alat", "tentang"), 1):
+            root.bind("<Control-Key-%d>" % idx, lambda e, k=key: self.show(k))
+        self.refresh()
+        self.tick()
+
+    def build(self):
+        shell = tk.Frame(self.root, bg=BG)
+        shell.pack(fill="both", expand=True)
+
+        self.side = tk.Frame(shell, bg=SIDEBAR, width=216)
+        self.side.pack(side="left", fill="y")
+        self.side.pack_propagate(False)
+        self.build_side()
+
+        right = tk.Frame(shell, bg=BG)
+        right.pack(side="left", fill="both", expand=True)
+
+        head = tk.Frame(right, bg=BG)
+        head.pack(fill="x", padx=22, pady=(18, 4))
+        box = tk.Frame(head, bg=BG)
+        box.pack(side="left")
+        self.judul = tk.Label(box, text="Dashboard", bg=BG, fg=FG,
+                              font=(FONT, 21, "bold"), anchor="w")
+        self.judul.pack(anchor="w")
+        self.sub = tk.Label(box, text="", bg=BG, fg=MUT, font=(FONT, SMALL), anchor="w")
+        self.sub.pack(anchor="w")
+        self.pill = tk.Label(head, text="memuat…", bg=CARD_ALT, fg=MUT,
+                             font=(FONT, TINY, "bold"), padx=14, pady=6)
+        self.pill.pack(side="right")
+
+        self.host = tk.Frame(right, bg=BG)
+        self.host.pack(fill="both", expand=True, padx=22, pady=14)
+
+        bar = tk.Frame(right, bg=BG)
+        bar.pack(fill="x", padx=22, pady=(0, 12))
+        self.status_lbl = tk.Label(bar, text="siap", bg=BG, fg=MUT,
+                                   font=(FONT, TINY), anchor="w")
+        self.status_lbl.pack(side="left")
+        tk.Label(bar, text="DikNom · " + APP + "  v" + VER, bg=BG, fg=DIM,
+                 font=(FONT, TINY)).pack(side="right")
+
+        try:
+            style_tree(self.root)
+        except Exception:
+            pass
+
+        self.pages["dashboard"] = Dashboard(self.host, self)
+        self.pages["antrean"] = AntreanPage(self.host, self)
+        self.pages["riwayat"] = RiwayatPage(self.host, self)
+        self.pages["pengaturan"] = PengaturanPage(self.host, self)
+        self.pages["alat"] = AlatPage(self.host, self)
+        self.pages["tentang"] = AboutPage(self.host, self)
+
+    def build_side(self):
+        brand = tk.Frame(self.side, bg=SIDEBAR)
+        brand.pack(fill="x", padx=18, pady=(22, 22))
+        mark = tk.Frame(brand, bg=SIDEBAR)
+        mark.pack(anchor="w")
+        tk.Frame(mark, bg=ACCENT, width=4, height=18).pack(side="left", padx=(0, 9))
+        tk.Label(mark, text="DikNom", bg=SIDEBAR, fg=FG,
+                 font=(FONT, 15, "bold")).pack(side="left")
+        tk.Label(brand, text="Printer", bg=SIDEBAR, fg=ACCENT,
+                 font=(FONT, SMALL)).pack(anchor="w", padx=(13, 0), pady=(2, 0))
+        tk.Label(brand, text="v" + VER, bg=SIDEBAR, fg=DIM,
+                 font=(FONT, TINY)).pack(anchor="w", padx=(13, 0))
+
+        tk.Label(self.side, text="MENU", bg=SIDEBAR, fg=DIM,
+                 font=(FONT, TINY, "bold")).pack(anchor="w", padx=22, pady=(0, 7))
+
+        self.nav = {}
+        self.nav_labels = {}
+        self.nav_bars = {}
+        for key, icon, label in (("dashboard", "▦", "Dashboard"),
+                                 ("antrean", "≡", "Antrean"),
+                                 ("riwayat", "◷", "Riwayat"),
+                                 ("pengaturan", "⚙", "Pengaturan"),
+                                 ("alat", "⛭", "Alat"),
+                                 ("tentang", "ⓘ", "Tentang")):
+            item = tk.Frame(self.side, bg=SIDEBAR, cursor="hand2")
+            item.pack(fill="x", padx=10, pady=1)
+            bar = tk.Frame(item, bg=SIDEBAR, width=3)
+            bar.pack(side="left", fill="y")
+            inner = tk.Frame(item, bg=SIDEBAR)
+            inner.pack(side="left", fill="x", expand=True, padx=(11, 8), pady=9)
+            ico = tk.Label(inner, text=icon, bg=SIDEBAR, fg=MUT, font=(FONT, 11),
+                           width=2, anchor="w")
+            ico.pack(side="left")
+            lab = tk.Label(inner, text=label, bg=SIDEBAR, fg=MUT, font=(FONT, BODY),
+                           anchor="w")
+            lab.pack(side="left", padx=(4, 0))
+            for w in (item, inner, ico, lab):
+                w.bind("<Button-1>", lambda e, k=key: self.show(k))
+                w.bind("<Enter>", lambda e, k=key: self.hover(k, True))
+                w.bind("<Leave>", lambda e, k=key: self.hover(k, False))
+            self.nav[key] = item
+            self.nav_labels[key] = (ico, lab)
+            self.nav_bars[key] = bar
+
+        tk.Frame(self.side, bg=SIDEBAR).pack(fill="both", expand=True)
+        kaki = tk.Frame(self.side, bg=SIDEBAR)
+        kaki.pack(fill="x", padx=18, pady=16)
+        tk.Label(kaki, text="Epson L360", bg=SIDEBAR, fg=MUT,
+                 font=(FONT, TINY)).pack(anchor="w")
+        tk.Label(kaki, text="Ctrl+1…6 ganti halaman", bg=SIDEBAR, fg=DIM,
+                 font=(FONT, TINY)).pack(anchor="w")
+
+    def hover(self, key, masuk):
+        if key == self.current:
+            return
+        warna = CARD if masuk else SIDEBAR
+        self.nav[key].configure(bg=warna)
+
+    def show(self, key):
+        if self.current:
+            self.pages[self.current].pack_forget()
+            self.nav[self.current].configure(bg=SIDEBAR)
+            self.nav_labels[self.current][0].configure(fg=MUT)
+            self.nav_labels[self.current][1].configure(fg=MUT)
+            self.nav_bars[self.current].configure(bg=SIDEBAR)
+        self.current = key
+        self.pages[key].pack(fill="both", expand=True)
+        self.nav[key].configure(bg=CARD)
+        self.nav_labels[key][0].configure(fg=ACCENT)
+        self.nav_labels[key][1].configure(fg=FG)
+        self.nav_bars[key].configure(bg=ACCENT)
+        judul = {"dashboard": ("Dashboard", "Ringkasan printer, antrean, dan jumlah lembar"),
+                 "antrean": ("Antrean", "Job yang sedang dan akan dicetak"),
+                 "riwayat": ("Riwayat", "Job yang tercatat CUPS"),
+                 "pengaturan": ("Pengaturan", "Urutan halaman saat mencetak"),
+                 "alat": ("Alat", "Diagnostik USB, CUPS, dan status kertas"),
+                 "tentang": ("Tentang", "Info aplikasi")}[key]
+        self.judul.configure(text=judul[0])
+        self.sub.configure(text=judul[1])
+        self.refresh_page()
+
+    def refresh_page(self):
+        page = self.pages.get(self.current)
+        if page is not None and hasattr(page, "refresh"):
+            try:
+                page.refresh()
+            except Exception as exc:
+                self.status(f"Gagal membaca data: {exc}")
+
+    def refresh(self):
+        self.refresh_page()
+        printer = daftar_printer()
+        usb = printer_usb()
+        if usb and printer:
+            self.pill.configure(text="TERHUBUNG", fg=GREEN)
+        elif printer:
+            self.pill.configure(text="PRINTER MATI", fg=RED)
+        else:
+            self.pill.configure(text="TIDAK ADA PRINTER", fg=RED)
+
+    def tick(self):
+        self.refresh()
+        self.root.after(3000, self.tick)
+
+    def status(self, teks):
+        self.status_lbl.configure(text=teks)
+
+
+# ------------------------------------------------------------------ CLI
+def cli():
+    printer = daftar_printer()
+    usb = printer_usb()
+    log = baca_pagelog()
+    cap = datetime.datetime.now().strftime("%d/%b/%Y")
+    hari = [e for e in log if e["waktu"].startswith(cap)]
+    print(APP, "v" + VER)
+    print("=" * 50)
+    if usb:
+        p = usb[0]
+        print(f"USB      : {p['pabrikan']} {p['produk']} ({p['node']})")
+        print(f"Node     : {device_node() or '—'}")
+    else:
+        print("USB      : printer tidak terdeteksi")
+    for nama, info in sorted(printer.items()):
+        print(f"Antrean  : {nama} — {info['message'] or 'siap'}")
+        print(f"Driver   : {info['model']}")
+    jobs = daftar_job("not-completed")
+    print(f"Job aktif: {len(jobs)}")
+    print(f"Hari ini : {sum(e['lembar'] for e in hari)} lembar "
+          f"({len(hari)} catatan)")
+    sejak = lembar_mulai_kapan()
+    print(f"Sejak    : {parse_waktu_log(sejak) if sejak else '—'}")
+
+
+def main():
+    if "--cli" in sys.argv or not os.environ.get("DISPLAY"):
+        cli()
+        return
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
